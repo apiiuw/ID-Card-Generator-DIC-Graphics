@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { IDCard, PrintSettings, Folder, UserSession } from './types';
 import {
   loadFoldersFromStorage,
@@ -17,6 +17,7 @@ import {
   updateFolder as updateFolderApi,
   deleteFolder as deleteFolderApi,
   syncFolderCards as syncFolderCardsApi,
+  updateSingleCard as updateSingleCardApi,
   fetchPrintSettings as fetchPrintSettingsApi,
   savePrintSettings as savePrintSettingsApi,
   checkServerHealth,
@@ -58,8 +59,14 @@ export const App: React.FC = () => {
   // Auth state
   const [session, setSession] = useState<UserSession | null>(() => loadUserSession());
   const [dbConnected, setDbConnected] = useState<boolean>(true);
+  const [isLoadingFolder, setIsLoadingFolder] = useState<boolean>(false);
   const [isSavingCards, setIsSavingCards] = useState<boolean>(false);
   const [saveStatus, setSaveStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  // Debounce refs for lightweight typing & localStorage persistence
+  const cardSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingCardSaveRef = useRef<{ folderId: string; card: IDCard; sortOrder: number } | null>(null);
+  const storageSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Folders state
   const [folders, setFolders] = useState<Folder[]>(() => loadFoldersFromStorage());
@@ -156,9 +163,19 @@ export const App: React.FC = () => {
   const [isGeneratingPDF, setIsGeneratingPDF] = useState(false);
   const [pdfProgress, setPdfProgress] = useState<PDFGenerationProgress | null>(null);
 
-  // Keep localStorage updated with folders
+  // Keep localStorage updated with folders (debounced so typing never freezes tablet CPU/RAM)
   useEffect(() => {
-    saveFoldersToStorage(folders);
+    if (storageSaveTimerRef.current) {
+      clearTimeout(storageSaveTimerRef.current);
+    }
+    storageSaveTimerRef.current = setTimeout(() => {
+      saveFoldersToStorage(folders);
+    }, 800);
+    return () => {
+      if (storageSaveTimerRef.current) {
+        clearTimeout(storageSaveTimerRef.current);
+      }
+    };
   }, [folders]);
 
   // Keep active folder id synced
@@ -166,9 +183,69 @@ export const App: React.FC = () => {
     saveActiveFolderIdToStorage(activeFolderId);
   }, [activeFolderId]);
 
+  // Flush any pending single-card debounced save immediately
+  const flushPendingCardSave = useCallback(async () => {
+    if (cardSaveTimerRef.current) {
+      clearTimeout(cardSaveTimerRef.current);
+      cardSaveTimerRef.current = null;
+    }
+    const pending = pendingCardSaveRef.current;
+    if (!pending) return;
+    pendingCardSaveRef.current = null;
+
+    setIsSavingCards(true);
+    try {
+      await updateSingleCardApi(pending.folderId, pending.card, pending.sortOrder);
+      setDbConnected(true);
+      setSaveStatus({ type: 'success', message: 'Tersimpan di database' });
+      setTimeout(() => {
+        setSaveStatus((curr) => (curr?.type === 'success' ? null : curr));
+      }, 2500);
+    } catch (err: unknown) {
+      console.warn('Failed to save card to MySQL:', err);
+      const errMsg = err instanceof Error ? err.message : 'Gagal menyimpan ke database';
+      setSaveStatus({
+        type: 'error',
+        message: `Peringatan: ${errMsg}. Periksa koneksi internet/server.`,
+      });
+    } finally {
+      setIsSavingCards(false);
+    }
+  }, []);
+
+  // Flush pending card save & localStorage if user closes or refreshes page
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      if (pendingCardSaveRef.current) {
+        const pending = pendingCardSaveRef.current;
+        pendingCardSaveRef.current = null;
+        fetch(`/api/cards/${pending.card.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            folderId: pending.folderId,
+            card: pending.card,
+            sortOrder: pending.sortOrder,
+          }),
+          keepalive: true,
+        }).catch(() => {});
+      }
+      saveFoldersToStorage(folders);
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [folders]);
+
   // When activeFolder changes, reload its cards into workspace (keep global MySQL settings unless folder overrides)
   useEffect(() => {
     if (activeFolder) {
+      // Cancel any stale card timer from previous folder
+      if (cardSaveTimerRef.current) {
+        clearTimeout(cardSaveTimerRef.current);
+        cardSaveTimerRef.current = null;
+      }
+      pendingCardSaveRef.current = null;
+
       setCards(activeFolder.cards || []);
       if (activeFolder.settings) {
         setSettings(activeFolder.settings);
@@ -182,8 +259,11 @@ export const App: React.FC = () => {
 
       // Fetch complete card details from server if connected (fetches high-res photos)
       if (activeFolderId && dbConnected) {
+        let cancelled = false;
+        setIsLoadingFolder(true);
         fetchFolderDetails(activeFolderId)
           .then((detailedFolder) => {
+            if (cancelled) return;
             if (detailedFolder && detailedFolder.cards) {
               setCards(detailedFolder.cards);
               setFolders((prev) =>
@@ -207,17 +287,30 @@ export const App: React.FC = () => {
           })
           .catch((err) => {
             console.warn('Failed to fetch detailed folder cards:', err);
+          })
+          .finally(() => {
+            if (!cancelled) setIsLoadingFolder(false);
           });
+        return () => {
+          cancelled = true;
+        };
       }
     }
   }, [activeFolderId, dbConnected]);
 
-  // Sync workspace cards changes back to current active folder in folders list & database
+  // Sync workspace cards changes in bulk (used for add, delete, duplicate, import, apply-to-all)
   const updateFolderCards = async (newCards: IDCard[]) => {
+    // Clear any pending single-card debounce so bulk sync is authoritative
+    if (cardSaveTimerRef.current) {
+      clearTimeout(cardSaveTimerRef.current);
+      cardSaveTimerRef.current = null;
+    }
+    pendingCardSaveRef.current = null;
+
     setCards(newCards);
     if (!activeFolderId) return;
 
-    // Update state & local storage immediately
+    // Update state immediately
     setFolders((prev) =>
       prev.map((f) =>
         f.id === activeFolderId
@@ -410,8 +503,34 @@ export const App: React.FC = () => {
   };
 
   const handleUpdateActiveCard = (updated: IDCard) => {
+    const idx = cards.findIndex((c) => c.id === updated.id);
     const updatedCards = cards.map((c) => (c.id === updated.id ? updated : c));
-    updateFolderCards(updatedCards);
+
+    // Update UI state immediately (typing & preview stay instant)
+    setCards(updatedCards);
+    if (!activeFolderId) return;
+
+    setFolders((prev) =>
+      prev.map((f) =>
+        f.id === activeFolderId
+          ? { ...f, cards: updatedCards, updatedAt: new Date().toISOString() }
+          : f
+      )
+    );
+
+    // Debounce single-card MySQL sync (650ms after user stops typing)
+    // so we send only 1 tiny card payload instead of flooding the tablet/network
+    pendingCardSaveRef.current = {
+      folderId: activeFolderId,
+      card: updated,
+      sortOrder: idx >= 0 ? idx + 1 : updatedCards.length,
+    };
+    if (cardSaveTimerRef.current) {
+      clearTimeout(cardSaveTimerRef.current);
+    }
+    cardSaveTimerRef.current = setTimeout(() => {
+      flushPendingCardSave();
+    }, 650);
   };
 
   const handleDeleteCard = (id: string) => {
@@ -574,7 +693,10 @@ export const App: React.FC = () => {
           <div className="flex items-center gap-2.5">
             <button
               type="button"
-              onClick={() => setAppView('folders')}
+              onClick={async () => {
+                await flushPendingCardSave();
+                setAppView('folders');
+              }}
               className="p-1.5 hover:bg-slate-100 active:bg-slate-200 text-slate-600 rounded-lg transition-colors cursor-pointer flex items-center gap-1 text-xs font-semibold"
               title="Kembali ke Daftar Folder"
             >
@@ -595,7 +717,12 @@ export const App: React.FC = () => {
               </span>
 
               {/* Real-time DB Sync Indicator */}
-              {isSavingCards ? (
+              {isLoadingFolder ? (
+                <span className="flex items-center gap-1 text-[10px] bg-blue-50 text-blue-700 border border-blue-200 px-2 py-0.5 rounded-full font-medium">
+                  <RotateCw className="w-2.5 h-2.5 animate-spin" />
+                  Memuat...
+                </span>
+              ) : isSavingCards ? (
                 <span className="flex items-center gap-1 text-[10px] bg-amber-50 text-amber-700 border border-amber-200 px-2 py-0.5 rounded-full font-medium animate-pulse">
                   <RotateCw className="w-2.5 h-2.5 animate-spin" />
                   Menyimpan...

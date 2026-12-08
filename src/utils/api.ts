@@ -87,6 +87,21 @@ export async function syncFolderCards(folderId: string, cards: IDCard[]): Promis
   }
 }
 
+export async function updateSingleCard(
+  folderId: string,
+  card: IDCard,
+  sortOrder?: number
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/cards/${card.id}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ folderId, card, sortOrder }),
+  });
+  if (!res.ok) {
+    throw new Error('Gagal menyimpan perubahan kartu ke MySQL.');
+  }
+}
+
 export async function fetchPrintSettings(): Promise<PrintSettings | null> {
   try {
     const res = await fetch(`${API_BASE}/settings`);

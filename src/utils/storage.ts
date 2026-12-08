@@ -166,9 +166,25 @@ export function loadFoldersFromStorage(): Folder[] {
 
 export function saveFoldersToStorage(folders: Folder[]): void {
   try {
-    localStorage.setItem(STORAGE_KEY_FOLDERS, JSON.stringify(folders));
+    // Strip large base64 data URLs before caching in localStorage so browser memory
+    // and the ~5MB localStorage quota on tablets/phones are never exceeded.
+    const lightweightFolders = folders.map((folder) => ({
+      ...folder,
+      cards: (folder.cards || []).map((c) => ({
+        ...c,
+        photoUrl:
+          c.photoUrl && c.photoUrl.startsWith('data:') && c.photoUrl.length > 4096
+            ? ''
+            : c.photoUrl,
+        qrCodeUrl:
+          c.qrCodeUrl && c.qrCodeUrl.startsWith('data:') && c.qrCodeUrl.length > 4096
+            ? ''
+            : c.qrCodeUrl,
+      })),
+    }));
+    localStorage.setItem(STORAGE_KEY_FOLDERS, JSON.stringify(lightweightFolders));
   } catch (e) {
-    console.error('Failed to save folders to localStorage:', e);
+    console.warn('Failed to save folders to localStorage (quota/memory):', e);
   }
 }
 

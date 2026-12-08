@@ -261,6 +261,56 @@ app.put('/api/folders/:id/cards/sync', async (req, res) => {
   }
 });
 
+// Update or insert a single card (lightweight endpoint for editing without sending entire folder)
+app.put('/api/cards/:id', async (req, res) => {
+  try {
+    const { id: cardId } = req.params;
+    const { folderId, card, sortOrder } = req.body;
+
+    if (!folderId || !card) {
+      return res.status(400).json({ error: 'folderId dan data card wajib diisi.' });
+    }
+
+    await pool.query(
+      `INSERT INTO cards (id, folder_id, title, name, company, id_label, id_number, photo_url, code_format, qr_type, qr_code_url, color_theme, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         title = VALUES(title),
+         name = VALUES(name),
+         company = VALUES(company),
+         id_label = VALUES(id_label),
+         id_number = VALUES(id_number),
+         photo_url = VALUES(photo_url),
+         code_format = VALUES(code_format),
+         qr_type = VALUES(qr_type),
+         qr_code_url = VALUES(qr_code_url),
+         color_theme = VALUES(color_theme)`,
+      [
+        cardId,
+        folderId,
+        card.title || '',
+        card.name || '',
+        card.company || '',
+        card.idLabel || '',
+        card.idNumber || '',
+        card.photoUrl || '',
+        card.codeFormat || 'qr',
+        card.qrType || 'auto',
+        card.qrCodeUrl || '',
+        card.colorTheme || '#000000',
+        sortOrder || card.sortOrder || 1,
+      ]
+    );
+
+    await pool.query('UPDATE folders SET updated_at = NOW() WHERE id = ?', [folderId]);
+
+    res.json({ success: true, id: cardId });
+  } catch (err) {
+    console.error('Update single card error:', err);
+    res.status(500).json({ error: 'Gagal menyimpan perubahan kartu ke database.' });
+  }
+});
+
 // ---------------------------------------------------------
 // PRINT SETTINGS: /api/settings
 // ---------------------------------------------------------
